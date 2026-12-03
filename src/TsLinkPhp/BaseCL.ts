@@ -18,6 +18,30 @@ export type BatchConfig = {
 	maxRequests: number,
 }
 
+export type RetryConfig = {
+	/** How many times a failed request is re-sent after the first attempt (0 = no retry). */
+	maxRetries: number,
+	/** Delay in ms before a retry; a function gets the retry number (1, 2, ...) - e.g. for exponential backoff. */
+	delay: number | ((retry: number) => number),
+}
+
+export type RetryEvent = {
+	/** Number of the attempt that just failed (1 = the first send). */
+	attempt: number,
+	/** maxRetries + 1 */
+	maxAttempts: number,
+	/** Delay in ms before the next attempt. */
+	delay: number,
+	error: Error|any,
+	/** Server response, if any arrived (in batch mode the whole batch response). */
+	rawResponse: any,
+	/** HTTP status, if available. */
+	status: number|null,
+	/** Calls that will be (canRetry: would be) re-sent: [srcData] for a single call, the affected items in batch mode. */
+	requests: EventMethodCallData[],
+	isBatch: boolean,
+}
+
 type BatchQueueItem = {
 	id: number,
 	srcData: EventMethodCallData,
@@ -39,6 +63,15 @@ export class BaseCL {
 	public onLoaded : ((handle : any, data : any)=>void)|null = null;
 
 	public onError : ((handle : any, ev: EventError)=>void)|null = null;
+
+	/** Retry rules; null = a failed request throws immediately. */
+	public retryConfig : RetryConfig|null = null;
+
+	/** Called (and awaited) after a failed attempt that will be retried, before waiting for the next attempt. */
+	public onRetry : ((ev: RetryEvent) => void|Promise<void>)|null = null;
+
+	/** Decides whether a failed attempt may be retried; when not set, every failure is retried (while attempts remain). */
+	public canRetry : ((ev: RetryEvent) => boolean|Promise<boolean>)|null = null;
 
     public dataFetcher: (input: RequestInfo | URL, init: RequestInit, ev: ClCallEvent) => Promise<DataFetcherResponse> = this.defaultDataFetcher;
 
@@ -73,6 +106,19 @@ export class BaseCL {
 		//console.log('fetch res', res);
 		return res;
     }
+
+	protected sleep(ms: number) : Promise<void> {
+		return new Promise(resolve => setTimeout(resolve, ms));
+	}
+
+	protected retryDelay(retry: number) : number {
+		const delay = this.retryConfig?.delay ?? 0;
+		return typeof delay === 'function' ? delay(retry) : delay;
+	}
+
+	protected maxAttempts() : number {
+		return Math.max(0, this.retryConfig?.maxRetries ?? 0) + 1;
+	}
 
 	// @ts-ignore
 	protected buildCallData(methodName : string, args : any) : { srcData: EventMethodCallData, uploads: Record<string, File> } {
@@ -151,24 +197,52 @@ export class BaseCL {
 			error: null,
 		};
 
-		try {
-			const fetchRes = await this.dataFetcher(ev.url, ev.requestInit, ev);
-			//console.log('fetchRes', fetchRes);
-			if (fetchRes.isBlob) {
-				return fetchRes.response;
-			}
-			else
-			{
-				response = fetchRes.response;
+		const maxAttempts = this.maxAttempts();
 
-				if (response.status == "ok")
-				{
-					if (newDataType) response.response = new newDataType(response.response);
-					return response.response;
-				}
-				else
-				{
-					throw new Error(response.exception);
+		try {
+			for (let attempt = 1; ; attempt++) {
+				let status: number|null = null;
+				response = undefined;
+				try {
+					const fetchRes = await this.dataFetcher(ev.url, ev.requestInit, ev);
+					status = fetchRes.status ?? null;
+					//console.log('fetchRes', fetchRes);
+					if (fetchRes.isBlob) {
+						return fetchRes.response;
+					}
+					else
+					{
+						response = fetchRes.response;
+
+						if (response.status == "ok")
+						{
+							if (newDataType) response.response = new newDataType(response.response);
+							return response.response;
+						}
+						else
+						{
+							throw new Error(response.exception);
+						}
+					}
+				} catch (exc: any) {
+					if (attempt < maxAttempts) {
+						const retryEv: RetryEvent = {
+							attempt,
+							maxAttempts,
+							delay: this.retryDelay(attempt),
+							error: exc,
+							rawResponse: response ?? null,
+							status,
+							requests: [srcData],
+							isBatch: false,
+						};
+						if (!this.canRetry || await this.canRetry(retryEv)) {
+							if (this.onRetry) await this.onRetry(retryEv);
+							await this.sleep(retryEv.delay);
+							continue;
+						}
+					}
+					throw exc;
 				}
 			}
 		} catch (exc: any) {
@@ -223,9 +297,24 @@ export class BaseCL {
 	 * (sleepTimeout/maxTimeout/maxRequests). Passing null returns a clone with batching off.
 	 */
 	public useBatchAuto(config: BatchConfig|null) : this {
-		const clone = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
+		const clone = this.cloneWithEmptyQueue();
 		clone.batchMode = config !== null;
 		clone.batchConfig = config;
+		return clone;
+	}
+
+	/**
+	 * Returns a clone of this instance with the given retry rules (null = no retry); the original instance
+	 * is left unchanged. The clone keeps the batch mode settings but has its own (empty) batch queue.
+	 */
+	public useRetry(config: RetryConfig|null) : this {
+		const clone = this.cloneWithEmptyQueue();
+		clone.retryConfig = config;
+		return clone;
+	}
+
+	protected cloneWithEmptyQueue() : this {
+		const clone = Object.assign(Object.create(Object.getPrototypeOf(this)), this) as this;
 		clone.batchQueue = [];
 		clone.batchNextId = 1;
 		clone.batchSleepTimer = null;
@@ -242,14 +331,85 @@ export class BaseCL {
 		this.batchQueue = [];
 		if (queue.length === 0) return;
 
+		const maxAttempts = this.maxAttempts();
+		let pending = queue;
+
+		for (let attempt = 1; pending.length > 0; attempt++) {
+			const ev = this.buildBatchRequest(pending);
+			let failed: { q: BatchQueueItem, error: any }[] = [];
+			let status: number|null = null;
+			let rawResponse: any = null;
+
+			try {
+				const fetchRes = await this.dataFetcher(ev.url, ev.requestInit, ev);
+				status = fetchRes.status ?? null;
+				rawResponse = fetchRes.response ?? null;
+				const items: any[] = fetchRes.response?.batch ?? [];
+				const byId = new Map(items.map((item: any) => [item.id, item]));
+
+				for (const q of pending) {
+					const item = byId.get(q.id);
+					if (!item) {
+						failed.push({ q, error: new Error('Missing response for batch item id ' + q.id) });
+					} else if (item.status === "ok") {
+						q.resolve(q.newDataType ? new q.newDataType(item.response) : item.response);
+					} else {
+						failed.push({ q, error: new Error(item.exception) });
+					}
+				}
+			} catch (exc: any) {
+				// transport failure - every pending item failed
+				failed = pending.map(q => ({ q, error: exc }));
+			}
+
+			pending = [];
+			if (failed.length === 0) break;
+
+			if (attempt >= maxAttempts) {
+				for (const f of failed) f.q.reject(f.error);
+				break;
+			}
+
+			const delay = this.retryDelay(attempt);
+			const makeEvent = (error: any, requests: EventMethodCallData[]) : RetryEvent => ({
+				attempt, maxAttempts, delay, error, rawResponse, status, requests, isBatch: true,
+			});
+
+			let firstError: any = undefined;
+			for (const f of failed) {
+				try {
+					if (!this.canRetry || await this.canRetry(makeEvent(f.error, [f.q.srcData]))) {
+						if (pending.length === 0) firstError = f.error;
+						pending.push(f.q);
+					} else {
+						f.q.reject(f.error);
+					}
+				} catch (exc: any) {
+					f.q.reject(exc);
+				}
+			}
+
+			if (pending.length > 0) {
+				try {
+					if (this.onRetry) await this.onRetry(makeEvent(firstError, pending.map(q => q.srcData)));
+				} catch (exc: any) {
+					for (const q of pending) q.reject(exc);
+					break;
+				}
+				await this.sleep(delay);
+			}
+		}
+	}
+
+	protected buildBatchRequest(items: BatchQueueItem[]) : ClCallEvent {
 		const uploads: Record<string, File> = {};
-		for (const item of queue) {
+		for (const item of items) {
 			for (const k in item.uploads) {
 				uploads[`${item.id}_${k}`] = item.uploads[k];
 			}
 		}
 
-		const batch = queue.map(item => ({ id: item.id, ...item.srcData }));
+		const batch = items.map(item => ({ id: item.id, ...item.srcData }));
 
 		let contentType: string|null;
 		let postData: string|FormData;
@@ -266,33 +426,14 @@ export class BaseCL {
 			postData = JSON.stringify({ batch });
 		}
 
-		const ev: ClCallEvent = {
+		return {
 			url: this.url,
 			requestInit: {
 				method: 'POST',
 				body: postData,
 				headers: contentType ? { 'Content-Type': contentType } : {},
 			}
-		}
-
-		try {
-			const fetchRes = await this.dataFetcher(ev.url, ev.requestInit, ev);
-			const items: any[] = fetchRes.response?.batch ?? [];
-			const byId = new Map(items.map((item: any) => [item.id, item]));
-
-			for (const q of queue) {
-				const item = byId.get(q.id);
-				if (!item) {
-					q.reject(new Error('Missing response for batch item id ' + q.id));
-				} else if (item.status === "ok") {
-					q.resolve(q.newDataType ? new q.newDataType(item.response) : item.response);
-				} else {
-					q.reject(new Error(item.exception));
-				}
-			}
-		} catch (exc: any) {
-			for (const q of queue) q.reject(exc);
-		}
+		};
 	}
 
 	// @ts-ignore

@@ -27,6 +27,13 @@
  - **Bridges\Symfony**: Removed unused `App\Services\ItemFinder` import from `GenTlCommand`
  - Added `nette/application`, `nette/http`, `tracy/tracy`, `symfony/console`, and `murdej/php-libs` to
    `require-dev` — needed to develop/test the classes under `Bridges/`
+ - **BaseCL**: Added retrying of failed requests — `retryConfig` (`maxRetries`, `delay` as ms or a
+   function of the retry number) or `useRetry(config)` (returns a clone); the exception is thrown only after
+   the last failed attempt. New hooks: `onRetry` (after a failed attempt, before waiting for the next one)
+   and `canRetry` (decides whether to retry). Works for single calls and batch mode (in a batch only the
+   failed items are re-sent)
+ - **BaseCL.js**: Regenerated from `BaseCL.ts` (it was outdated and lacked batch mode); now compiled with
+   target ES2015 instead of ES5 (TypeScript 7 no longer supports an ES5 target)
  - **BaseCL**: Added client-side batch mode — `useBatch(callback?)`, `useBatchAuto(config)`, and `send()`
    queue/coalesce several method calls into a single HTTP request
  - Added a test suite (PHPUnit, `tests/`) and `.gitattributes` (`export-ignore` for `tests/`, `docs/`,

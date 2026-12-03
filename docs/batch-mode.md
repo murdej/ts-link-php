@@ -189,3 +189,5 @@ same `{id}_` prefix before resolving each item, so application code never has to
   single-call type signatures.
 - `useBatchAuto()`'s clone shares nothing mutable with the instance it was cloned from — each has its own
   queue and timers, so batching one doesn't affect the other.
+- Failed items can be re-sent automatically. See [Retrying failed requests](retry.md#batch-mode): only the
+  failed items are re-sent, and `onRetry`/`canRetry` are called for batch sends too (`ev.isBatch === true`).

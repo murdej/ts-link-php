@@ -10,6 +10,7 @@ no manual fetch calls, no hand-written DTOs.
 - [Context, middleware, uploads & errors](advanced-features.md) — shared request context, middleware,
   argument preparers, file upload/download, error handling
 - [Batch mode](batch-mode.md) — send several method calls in a single HTTP request
+- [Retrying failed requests](retry.md) — re-send failed calls (`retryConfig`, `useRetry()`, `onRetry`, `canRetry`)
 - [Nette & Symfony integration](nette-bridge.md) — the ready-made HTTP endpoint and console command
 - [Code generation options](code-generation.md) — configuring `TsCodeGenerator`
 
